@@ -1212,3 +1212,67 @@ TEST_F(MappedExtForeignBufferTest, foreign_buffer_can_be_used_as_cursor)
     consumer.roundtrip();
     expect_server_still_works();
 }
+
+namespace
+{
+class ExtForeignBufferOutputTest : public ExtForeignBufferTest
+{
+public:
+    wlcs::WlHandle<ext_output_image_capture_source_manager_v1> output_sources{
+        consumer.bind_if_supported<ext_output_image_capture_source_manager_v1>(wlcs::AnyVersion)};
+
+    auto output_session() -> std::unique_ptr<wlcs::ExtForeignBufferSessionV1>
+    {
+        auto const& source = capture_sources.emplace_back(wlcs::wrap_wl_object(
+            ext_output_image_capture_source_manager_v1_create_source(output_sources, consumer.output_state(0).output)));
+        return std::make_unique<wlcs::ExtForeignBufferSessionV1>(ext_foreign_buffer_manager_v1_get_session(manager, source));
+    }
+};
+}
+
+TEST_F(ExtForeignBufferOutputTest, get_buffer_sends_size_of_output)
+{
+    auto const output = consumer.output_state(0);
+    ASSERT_THAT(output.mode_size, Ne(std::nullopt));
+    auto const [width, height] = output.mode_size.value();
+    auto const scale = output.scale.value_or(1);
+    auto const session = output_session();
+
+    auto const buffer = buffer_for(*session);
+
+    EXPECT_THAT(session->sizes(), ElementsAre(SizeEvent{
+        static_cast<uint32_t>(width),
+        static_cast<uint32_t>(height),
+        static_cast<uint32_t>(width / scale),
+        static_cast<uint32_t>(height / scale)}));
+}
+
+TEST_F(ExtForeignBufferOutputTest, output_content_is_shown_and_updates)
+{
+    auto const output = consumer.output_state(0);
+    auto const scale = output.scale.value_or(1);
+    auto const source = make_toplevel_source("source", red);
+    the_server().move_surface_to(source->surface, 0, 0);
+    source->show(red);
+
+    auto const session = output_session();
+    auto const buffer = buffer_for(*session);
+    auto const [consumer_window, consumer_capture] = make_window_capture_pair();
+    // Keep the consumer away from the source, so it doesn't cover it
+    the_server().move_surface_to(consumer_window->surface, 200, 200);
+    wl_surface_set_buffer_scale(*consumer_window, scale);
+    consumer_window->attach(buffer);
+
+    auto const source_pixel_is = [scale](uint32_t color)
+        {
+            return [scale, color](CapturedFrame const& image)
+                {
+                    return image.size.width.as_int() > 50 * scale && image.size.height.as_int() > 50 * scale &&
+                           image.at(50 * scale, 50 * scale) == color;
+                };
+        };
+    EXPECT_TRUE(consumer_capture->wait_for(source_pixel_is(red), "red source at (50, 50)"));
+
+    source->show(green);
+    EXPECT_TRUE(consumer_capture->wait_for(source_pixel_is(green), "green source at (50, 50)"));
+}
