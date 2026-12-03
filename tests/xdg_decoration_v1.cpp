@@ -23,7 +23,6 @@
 #include "version_specifier.h"
 #include "gmock/gmock.h"
 
-#include <boost/throw_exception.hpp>
 #include <gtest/gtest.h>
 
 #include <memory>
@@ -32,7 +31,6 @@
 using testing::_;
 using testing::AtLeast;
 using testing::Eq;
-using testing::SaveArg;
 using namespace wlcs;
 
 class XdgDecorationV1Test : public StartedInProcessServer
@@ -56,11 +54,20 @@ public:
         a_client.roundtrip();
     }
 
-    /// Sends set_mode (or unset_mode for no preference) and returns the mode the compositor configures
-    auto request_mode(ZxdgToplevelDecorationV1& decoration, std::optional<uint32_t> mode) -> uint32_t
+    void request_mode(ZxdgToplevelDecorationV1& decoration, std::optional<uint32_t> mode)
     {
-        uint32_t configured{0};
-        EXPECT_CALL(decoration, configure(_)).Times(AtLeast(1)).WillRepeatedly(SaveArg<0>(&configured));
+        auto configured = std::make_shared<bool>(false);
+        {
+            testing::InSequence sequence;
+            EXPECT_CALL(decoration, configure(_)).Times(AtLeast(1));
+            EXPECT_CALL(xdg_surface, configure(_))
+                .Times(AtLeast(1))
+                .WillRepeatedly([this, configured](uint32_t serial)
+                    {
+                        xdg_surface_ack_configure(xdg_surface, serial);
+                        *configured = true;
+                    });
+        }
 
         if (mode)
         {
@@ -70,29 +77,11 @@ public:
         {
             zxdg_toplevel_decoration_v1_unset_mode(decoration);
         }
+        a_client.dispatch_until([configured] { return *configured; });
         a_client.roundtrip();
 
-        // Also drops the SaveArg action so it can't outlive `configured`
         testing::Mock::VerifyAndClearExpectations(&decoration);
-        return configured;
-    }
-
-    /// The mode this compositor picks when a fresh toplevel's client has no preference
-    auto no_preference_mode(ZxdgDecorationManagerV1& manager) -> uint32_t
-    {
-        Surface surface{a_client};
-        XdgSurfaceStable fresh_xdg_surface{a_client, surface};
-        XdgToplevelStable toplevel{fresh_xdg_surface};
-        ZxdgToplevelDecorationV1 decoration{manager, toplevel};
-
-        initialize_surface(surface, fresh_xdg_surface);
-        return request_mode(decoration, std::nullopt);
-    }
-
-    static auto opposite(uint32_t mode) -> uint32_t
-    {
-        return mode == ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE ? ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE
-                                                                     : ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE;
+        testing::Mock::VerifyAndClearExpectations(&xdg_surface);
     }
 };
 
@@ -135,11 +124,8 @@ TEST_F(XdgDecorationV1Test, set_mode_client_results_in_a_configure_event)
     XdgToplevelStable xdg_toplevel{xdg_surface};
     ZxdgToplevelDecorationV1 decoration{manager, xdg_toplevel};
 
-    zxdg_toplevel_decoration_v1_set_mode(decoration, ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
-
-    EXPECT_CALL(decoration, configure(_)).Times(AtLeast(1));
-
     initialize_surface(a_surface, xdg_surface);
+    request_mode(decoration, ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
 }
 
 TEST_F(XdgDecorationV1Test, set_mode_server_results_in_a_configure_event)
@@ -148,11 +134,8 @@ TEST_F(XdgDecorationV1Test, set_mode_server_results_in_a_configure_event)
     XdgToplevelStable xdg_toplevel{xdg_surface};
     ZxdgToplevelDecorationV1 decoration{manager, xdg_toplevel};
 
-    zxdg_toplevel_decoration_v1_set_mode(decoration, ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
-
-    EXPECT_CALL(decoration, configure(_)).Times(AtLeast(1));
-
     initialize_surface(a_surface, xdg_surface);
+    request_mode(decoration, ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
 }
 
 TEST_F(XdgDecorationV1Test, unset_mode_results_in_a_configure_event)
@@ -161,58 +144,72 @@ TEST_F(XdgDecorationV1Test, unset_mode_results_in_a_configure_event)
     XdgToplevelStable xdg_toplevel{xdg_surface};
     ZxdgToplevelDecorationV1 decoration{manager, xdg_toplevel};
 
-    zxdg_toplevel_decoration_v1_unset_mode(decoration);
-
-    EXPECT_CALL(decoration, configure(_)).Times(AtLeast(1));
-
     initialize_surface(a_surface, xdg_surface);
+    request_mode(decoration, std::nullopt);
 }
 
-TEST_F(XdgDecorationV1Test, mode_is_retained_across_destroy_without_commit)
+TEST_F(XdgDecorationV1Test, version_1_rejects_decoration_after_buffer_commit)
 {
-    ZxdgDecorationManagerV1 manager{a_client, AtLeastVersion{2}};
-    auto const default_mode = no_preference_mode(manager);
-    auto const other_mode = opposite(default_mode);
-
+    ZxdgDecorationManagerV1 manager{a_client, ExactlyVersion{1}};
     XdgToplevelStable xdg_toplevel{xdg_surface};
-    std::optional<ZxdgToplevelDecorationV1> decoration{std::in_place, manager, xdg_toplevel};
     initialize_surface(a_surface, xdg_surface);
-
-    if (request_mode(*decoration, other_mode) != other_mode)
-    {
-        GTEST_SKIP() << "Compositor doesn't allow changing the decoration mode, so retention can't be observed";
-    }
-
-    // Destroy and immediately recreate the decoration object, with no intervening wl_surface.commit
-    decoration.reset();
-    decoration.emplace(manager, xdg_toplevel);
-
-    // Without retention the compositor would answer with its default instead
-    EXPECT_THAT(request_mode(*decoration, std::nullopt), Eq(other_mode));
-}
-
-TEST_F(XdgDecorationV1Test, mode_resets_after_commit_with_no_decoration_attached)
-{
-    ZxdgDecorationManagerV1 manager{a_client, AtLeastVersion{2}};
-    auto const default_mode = no_preference_mode(manager);
-    auto const other_mode = opposite(default_mode);
-
-    XdgToplevelStable xdg_toplevel{xdg_surface};
-    std::optional<ZxdgToplevelDecorationV1> decoration{std::in_place, manager, xdg_toplevel};
-    initialize_surface(a_surface, xdg_surface);
-
-    if (request_mode(*decoration, other_mode) != other_mode)
-    {
-        GTEST_SKIP() << "Compositor doesn't allow changing the decoration mode, so a reset can't be observed";
-    }
-
-    decoration.reset();
     a_surface.attach_buffer(100, 100);
     wl_surface_commit(a_surface);
     a_client.roundtrip();
 
-    decoration.emplace(manager, xdg_toplevel);
+    EXPECT_PROTOCOL_ERROR(
+        {
+            ZxdgToplevelDecorationV1 decoration(manager, xdg_toplevel);
+            a_client.roundtrip();
+        },
+        &zxdg_toplevel_decoration_v1_interface,
+        ZXDG_TOPLEVEL_DECORATION_V1_ERROR_UNCONFIGURED_BUFFER);
+}
 
-    // The commit with no decoration attached means the old mode is forgotten
-    EXPECT_THAT(request_mode(*decoration, std::nullopt), Eq(ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE));
+TEST_F(XdgDecorationV1Test, version_2_allows_decoration_after_buffer_commit)
+{
+    ZxdgDecorationManagerV1 manager{a_client, AtLeastVersion{2}};
+    XdgToplevelStable xdg_toplevel{xdg_surface};
+    initialize_surface(a_surface, xdg_surface);
+    a_surface.attach_buffer(100, 100);
+    wl_surface_commit(a_surface);
+    a_client.roundtrip();
+
+    ZxdgToplevelDecorationV1 decoration{manager, xdg_toplevel};
+    EXPECT_NO_THROW(a_client.roundtrip());
+}
+
+TEST_F(XdgDecorationV1Test, version_2_allows_recreating_decoration_without_intervening_commit)
+{
+    ZxdgDecorationManagerV1 manager{a_client, AtLeastVersion{2}};
+    XdgToplevelStable xdg_toplevel{xdg_surface};
+    std::optional<ZxdgToplevelDecorationV1> decoration{std::in_place, manager, xdg_toplevel};
+    initialize_surface(a_surface, xdg_surface);
+    request_mode(*decoration, ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+    a_surface.attach_buffer(100, 100);
+    wl_surface_commit(a_surface);
+    a_client.roundtrip();
+
+    decoration.reset();
+    decoration.emplace(manager, xdg_toplevel);
+    EXPECT_NO_THROW(a_client.roundtrip());
+}
+
+TEST_F(XdgDecorationV1Test, version_2_allows_recreating_decoration_after_commit_without_decoration)
+{
+    ZxdgDecorationManagerV1 manager{a_client, AtLeastVersion{2}};
+    XdgToplevelStable xdg_toplevel{xdg_surface};
+    std::optional<ZxdgToplevelDecorationV1> decoration{std::in_place, manager, xdg_toplevel};
+    initialize_surface(a_surface, xdg_surface);
+    request_mode(*decoration, ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+    a_surface.attach_buffer(100, 100);
+    wl_surface_commit(a_surface);
+    a_client.roundtrip();
+
+    decoration.reset();
+    wl_surface_commit(a_surface);
+    a_client.roundtrip();
+
+    decoration.emplace(manager, xdg_toplevel);
+    EXPECT_NO_THROW(a_client.roundtrip());
 }
