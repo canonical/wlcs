@@ -57,6 +57,7 @@ uint32_t constexpr green = 0xff00ff00;
 uint32_t constexpr blue = 0xff0000ff;
 uint32_t constexpr yellow = 0xffffff00;
 uint32_t constexpr magenta = 0xffff00ff;
+uint32_t constexpr cyan = 0xff00ffff;
 uint32_t constexpr white = 0xffffffff;
 
 void fill(wlcs::ShmBuffer& buffer, uint32_t color)
@@ -448,6 +449,28 @@ public:
         consumer.roundtrip();
     }
 };
+
+/// The standard arrangement: a red source, a session for it with a buffer, and a consumer showing that buffer
+class MappedExtForeignBufferTest : public ExtForeignBufferTest
+{
+public:
+    void SetUp() override
+    {
+        ExtForeignBufferTest::SetUp();
+        source = make_toplevel_source("source", red);
+        session = session_for("source");
+        buffer.emplace(buffer_for(*session));
+        std::tie(consumer_window, consumer_capture) = make_window_capture_pair();
+        consumer_window->attach(*buffer);
+        ASSERT_TRUE(consumer_capture->wait_for_color(red));
+    }
+
+    std::unique_ptr<Window> source;
+    std::unique_ptr<wlcs::ExtForeignBufferSessionV1> session;
+    std::optional<wlcs::WlHandle<wl_buffer>> buffer;
+    std::unique_ptr<Window> consumer_window;
+    std::unique_ptr<Capture> consumer_capture;
+};
 }
 
 TEST_F(ExtForeignBufferTest, manager_can_be_bound)
@@ -661,6 +684,18 @@ TEST_F(ExtForeignBufferTest, get_buffer_after_invalidated_without_destroying_buf
         EXT_FOREIGN_BUFFER_SESSION_V1_ERROR_BUFFER_ACTIVE);
 }
 
+TEST_F(MappedExtForeignBufferTest, get_buffer_after_destroying_attached_buffer_succeeds)
+{
+    buffer.reset();
+    consumer.roundtrip();
+
+    auto const new_buffer = buffer_for(*session);
+    consumer_window->attach(new_buffer);
+    source->show(green);
+
+    EXPECT_TRUE(consumer_capture->wait_for_color(green));
+}
+
 TEST_F(ExtForeignBufferTest, attaching_foreign_buffer_maps_toplevel)
 {
     auto const source = make_toplevel_source("source", red);
@@ -713,6 +748,92 @@ TEST_F(ExtForeignBufferTest, content_matches_source)
         "the source's quadrants"));
 }
 
+TEST_F(MappedExtForeignBufferTest, content_updates_without_consumer_commit)
+{
+    for (auto const color : {green, yellow, magenta})
+    {
+        source->show(color);
+        EXPECT_TRUE(consumer_capture->wait_for_color(color));
+    }
+}
+
+TEST_F(MappedExtForeignBufferTest, content_keeps_updating_after_consumer_commit_without_attach)
+{
+    wl_surface_damage_buffer(*consumer_window, 0, 0, INT32_MAX, INT32_MAX);
+    wl_surface_commit(*consumer_window);
+    consumer.roundtrip();
+
+    source->show(green);
+
+    EXPECT_TRUE(consumer_capture->wait_for_color(green));
+}
+
+TEST_F(MappedExtForeignBufferTest, replacing_foreign_buffer_with_shm_buffer_stops_updates)
+{
+    consumer_window->commit_color(yellow);
+    ASSERT_TRUE(consumer_capture->wait_for_color(yellow));
+
+    source->show(green);
+    EXPECT_TRUE(consumer_capture->shows_no_frame_or(yellow));
+
+    consumer_window->commit_color(cyan);
+    EXPECT_TRUE(consumer_capture->wait_for_color(cyan));
+}
+
+TEST_F(MappedExtForeignBufferTest, replacing_foreign_buffer_with_another_foreign_buffer)
+{
+    auto const other_source = make_toplevel_source("other-source", magenta);
+    auto const other_session = session_for("other-source");
+    auto const other_buffer = buffer_for(*other_session);
+
+    consumer_window->attach(other_buffer);
+    ASSERT_TRUE(consumer_capture->wait_for_color(magenta));
+
+    source->show(green);
+    EXPECT_TRUE(consumer_capture->shows_no_frame_or(magenta));
+
+    other_source->show(cyan);
+    EXPECT_TRUE(consumer_capture->wait_for_color(cyan));
+}
+
+TEST_F(MappedExtForeignBufferTest, reattaching_same_foreign_buffer_keeps_updating)
+{
+    consumer_window->attach(*buffer);
+    consumer_window->attach(*buffer);
+
+    source->show(green);
+
+    EXPECT_TRUE(consumer_capture->wait_for_color(green));
+}
+
+TEST_F(MappedExtForeignBufferTest, buffer_still_works_after_attaching_null)
+{
+    commit_buffer(*consumer_window, nullptr);
+    consumer.roundtrip();
+
+    source->show(green);
+    consumer.roundtrip();
+
+    // The buffer can be attached again elsewhere, and has the latest content
+    Window const window{consumer, "second-consumer"};
+    commit_buffer(window, *buffer);
+    consumer.roundtrip();
+    toplevel("second-consumer");
+    EXPECT_THAT(current_color("second-consumer"), Optional(green));
+}
+
+TEST_F(MappedExtForeignBufferTest, same_buffer_on_two_surfaces)
+{
+    auto const [second_consumer_window, second_consumer_capture] = make_window_capture_pair("second-consumer");
+    second_consumer_window->attach(*buffer);
+    ASSERT_TRUE(second_consumer_capture->wait_for_color(red));
+
+    source->show(green);
+
+    EXPECT_TRUE(consumer_capture->wait_for_color(green));
+    EXPECT_TRUE(second_consumer_capture->wait_for_color(green));
+}
+
 TEST_F(ExtForeignBufferTest, foreign_buffer_on_subsurface)
 {
     auto const source = make_toplevel_source("source", red, 50, 50);
@@ -739,6 +860,31 @@ TEST_F(ExtForeignBufferTest, foreign_buffer_on_subsurface)
     EXPECT_TRUE(consumer_capture->wait_for(matches(green), "green subsurface over blue parent"));
 }
 
+TEST_F(MappedExtForeignBufferTest, consumer_buffer_scale_applies)
+{
+    wl_surface_set_buffer_scale(*consumer_window, 2);
+    consumer_window->attach(*buffer);
+
+    EXPECT_TRUE(consumer_capture->wait_for(
+        [](CapturedFrame const& image) { return image.size == wlcs::Size{50, 50} && image.centre() == red; },
+        "50x50 red"));
+}
+
+TEST_F(MappedExtForeignBufferTest, consumer_viewport_applies)
+{
+    auto const viewporter = consumer.bind_if_supported<wp_viewporter>(wlcs::AnyVersion);
+    auto const viewport = wlcs::wrap_wl_object(wp_viewporter_get_viewport(viewporter, *consumer_window));
+    wp_viewport_set_destination(viewport, 200, 150);
+    consumer_window->attach(*buffer);
+
+    EXPECT_TRUE(consumer_capture->wait_for(
+        [](CapturedFrame const& image) { return image.size == wlcs::Size{200, 150} && image.centre() == red; },
+        "200x150 red"));
+
+    source->show(green);
+    EXPECT_TRUE(consumer_capture->wait_for_color(green));
+}
+
 TEST_F(ExtForeignBufferTest, same_client_can_be_source_and_consumer)
 {
     auto const source = make_toplevel_source(consumer, "source", red);
@@ -751,6 +897,76 @@ TEST_F(ExtForeignBufferTest, same_client_can_be_source_and_consumer)
     source->show(green);
 
     EXPECT_TRUE(consumer_capture->wait_for_color(green));
+}
+
+TEST_F(MappedExtForeignBufferTest, minimized_source_keeps_updating)
+{
+    xdg_toplevel_set_minimized(*source);
+    source_client.roundtrip();
+
+    source->commit_color(green);
+
+    EXPECT_TRUE(consumer_capture->wait_for_color(green));
+}
+
+TEST_F(MappedExtForeignBufferTest, source_resize_sends_invalidated)
+{
+    source->show(red, 160, 120);
+
+    consumer.dispatch_until([&] { return session->invalidated_count() > 0; });
+}
+
+TEST_F(MappedExtForeignBufferTest, invalidated_is_sent_once_per_buffer)
+{
+    source->show(red, 160, 120);
+    consumer.dispatch_until([&] { return session->invalidated_count() > 0; });
+
+    source->show(red, 200, 150);
+    source->show(red, 100, 100);
+    dispatch_for(consumer, wlcs::helpers::a_short_time());
+
+    EXPECT_THAT(session->invalidated_count(), Eq(1));
+}
+
+TEST_F(MappedExtForeignBufferTest, invalidated_buffer_keeps_its_last_content_and_size)
+{
+    source->show(green, 160, 120);
+    consumer.dispatch_until([&] { return session->invalidated_count() > 0; });
+
+    EXPECT_TRUE(consumer_capture->shows_no_frame_or(red));
+    EXPECT_THAT(consumer_capture->size(), Eq(wlcs::Size{100, 100}));
+    EXPECT_THAT(current_color("consumer"), Optional(red));
+}
+
+TEST_F(MappedExtForeignBufferTest, new_buffer_after_invalidated_has_new_size_and_content)
+{
+    source->show(green, 160, 120);
+    consumer.dispatch_until([&] { return session->invalidated_count() > 0; });
+
+    buffer.reset();
+    buffer.emplace(buffer_for(*session));
+    EXPECT_THAT(session->sizes().back(), Eq(SizeEvent{160, 120, 160, 120}));
+
+    consumer_window->attach(*buffer);
+    EXPECT_TRUE(consumer_capture->wait_for(
+        [](CapturedFrame const& image) { return image.size == wlcs::Size{160, 120} && image.centre() == green; },
+        "160x120 green"));
+
+    // The new buffer is not invalidated by content updates at its size
+    source->show(yellow, 160, 120);
+    EXPECT_TRUE(consumer_capture->wait_for_color(yellow));
+    EXPECT_THAT(session->invalidated_count(), Eq(1));
+}
+
+TEST_F(MappedExtForeignBufferTest, content_change_does_not_invalidate)
+{
+    source->show(green);
+    ASSERT_TRUE(consumer_capture->wait_for_color(green));
+    source->show(yellow);
+    ASSERT_TRUE(consumer_capture->wait_for_color(yellow));
+    consumer.roundtrip();
+
+    EXPECT_THAT(session->invalidated_count(), Eq(0));
 }
 
 TEST_F(ExtForeignBufferTest, resize_without_buffer_does_not_invalidate)
@@ -774,6 +990,108 @@ TEST_F(ExtForeignBufferTest, resize_without_buffer_does_not_invalidate)
     EXPECT_TRUE(consumer_capture->wait_for(
         [](CapturedFrame const& image) { return image.size == wlcs::Size{160, 120} && image.centre() == green; },
         "160x120 green"));
+}
+
+TEST_F(MappedExtForeignBufferTest, source_scale_change_keeps_logical_size)
+{
+    wl_surface_set_buffer_scale(*source, 2);
+    source->show(green, 200, 200);
+
+    // Whether this invalidates the buffer depends on whether the compositor renders at the source's scale
+    dispatch_for(consumer, wlcs::helpers::a_short_time());
+    if (session->invalidated_count() > 0)
+    {
+        buffer.reset();
+        buffer.emplace(buffer_for(*session));
+        consumer_window->attach(*buffer);
+    }
+
+    auto const size = session->sizes().back();
+    EXPECT_THAT(size.logical_width, Eq(100u));
+    EXPECT_THAT(size.logical_height, Eq(100u));
+    EXPECT_TRUE(consumer_capture->wait_for_color(green));
+}
+
+TEST_F(MappedExtForeignBufferTest, source_subsurface_is_included_without_invalidating)
+{
+    std::optional<wlcs::Subsurface> subsurface{std::in_place, source->surface};
+    wlcs::ShmBuffer subsurface_buffer{source_client, 50, 50};
+    fill(subsurface_buffer, green);
+    commit_buffer(*subsurface, subsurface_buffer);
+    source->show(red);
+
+    EXPECT_TRUE(consumer_capture->wait_for(
+        [](CapturedFrame const& image) { return image.at(25, 25) == green && image.at(75, 75) == red; },
+        "green subsurface over red"));
+
+    subsurface.reset();
+    source->show(red);
+
+    EXPECT_TRUE(consumer_capture->wait_for(
+        [](CapturedFrame const& image) { return image.at(25, 25) == red && image.at(75, 75) == red; },
+        "red without subsurface"));
+    EXPECT_THAT(session->invalidated_count(), Eq(0));
+}
+
+TEST_F(MappedExtForeignBufferTest, destroying_source_toplevel_sends_stopped_once)
+{
+    source.reset();
+    source_client.roundtrip();
+    consumer.dispatch_until([&] { return session->stopped_count() > 0; });
+    dispatch_for(consumer, wlcs::helpers::a_short_time());
+    EXPECT_THAT(session->stopped_count(), Eq(1));
+
+    session.reset();
+    consumer.roundtrip();
+    expect_server_still_works();
+}
+
+TEST_F(MappedExtForeignBufferTest, source_client_disconnecting_sends_stopped)
+{
+    shutdown(wl_display_get_fd(source_client), SHUT_RDWR);
+
+    consumer.dispatch_until([&] { return session->stopped_count() > 0; });
+}
+
+TEST_F(MappedExtForeignBufferTest, buffer_keeps_last_content_after_stopped)
+{
+    source->show(green);
+    ASSERT_TRUE(consumer_capture->wait_for_color(green));
+
+    source.reset();
+    source_client.roundtrip();
+    consumer.dispatch_until([&] { return session->stopped_count() > 0; });
+
+    EXPECT_TRUE(consumer_capture->shows_no_frame_or(green));
+    EXPECT_THAT(current_color("consumer"), Optional(green));
+}
+
+TEST_F(MappedExtForeignBufferTest, get_buffer_after_stopped_always_returns_the_same_buffer)
+{
+    source->show(green, 120, 80);
+    consumer.dispatch_until([&] { return session->invalidated_count() > 0; });
+    buffer.reset();
+    buffer.emplace(buffer_for(*session));
+    consumer_window->attach(*buffer);
+    ASSERT_TRUE(consumer_capture->wait_for_color(green));
+
+    source.reset();
+    source_client.roundtrip();
+    consumer.dispatch_until([&] { return session->stopped_count() > 0; });
+
+    for (int i = 0; i < 3; ++i)
+    {
+        buffer.reset();
+        buffer.emplace(buffer_for(*session));
+        EXPECT_THAT(session->sizes().back(), Eq(SizeEvent{120, 80, 120, 80}));
+
+        consumer_window->attach(*buffer);
+        EXPECT_THAT(current_color("consumer"), Optional(green));
+    }
+
+    EXPECT_THAT(session->sizes(), SizeIs(5));
+    EXPECT_THAT(session->invalidated_count(), Eq(1));
+    EXPECT_THAT(session->stopped_count(), Eq(1));
 }
 
 TEST_F(ExtForeignBufferTest, session_for_closed_toplevel_sends_stopped)
@@ -805,6 +1123,47 @@ TEST_F(ExtForeignBufferTest, buffer_can_be_destroyed_before_its_size_arrives)
     EXPECT_THAT(session->sizes().back(), Eq(SizeEvent{100, 100, 100, 100}));
 }
 
+TEST_F(MappedExtForeignBufferTest, buffer_stays_valid_after_session_destroyed)
+{
+    session.reset();
+    consumer.roundtrip();
+    source->show(green);
+    consumer.roundtrip();
+
+    Window const window{consumer, "second-consumer"};
+    commit_buffer(window, *buffer);
+    consumer.roundtrip();
+    toplevel("second-consumer");
+    EXPECT_THAT(current_color("second-consumer"), Ne(std::nullopt));
+    expect_server_still_works();
+}
+
+TEST_F(MappedExtForeignBufferTest, buffer_survives_consumer_window_being_destroyed)
+{
+    consumer_capture.reset();
+    consumer_window.reset();
+    consumer.roundtrip();
+    source->show(green);
+    consumer.roundtrip();
+
+    Window const window{consumer, "second-consumer"};
+    commit_buffer(window, *buffer);
+    consumer.roundtrip();
+    toplevel("second-consumer");
+    EXPECT_THAT(current_color("second-consumer"), Optional(green));
+}
+
+TEST_F(MappedExtForeignBufferTest, consumer_client_can_disconnect_with_active_session)
+{
+    shutdown(wl_display_get_fd(consumer), SHUT_RDWR);
+
+    source->show(green);
+    source->show(yellow);
+    wlcs::Client client{the_server()};
+    Window window{client, "new-client"};
+    window.show(white);
+}
+
 TEST_F(ExtForeignBufferTest, toplevel_can_show_its_own_content)
 {
     auto const window = make_toplevel_source(consumer, "consumer", blue);
@@ -834,5 +1193,22 @@ TEST_F(ExtForeignBufferTest, toplevels_can_show_each_others_content)
 
     EXPECT_THAT(first_session->sizes(), SizeIs(1));
     EXPECT_THAT(second_session->sizes(), SizeIs(1));
+    expect_server_still_works();
+}
+
+TEST_F(MappedExtForeignBufferTest, foreign_buffer_can_be_used_as_cursor)
+{
+    the_server().move_surface_to(consumer_window->surface, 0, 0);
+    auto pointer = the_server().create_pointer();
+    auto const serial = consumer.move_pointer_to(pointer, 50, 50);
+
+    wlcs::Surface cursor{consumer};
+    commit_buffer(cursor, *buffer);
+    wl_pointer_set_cursor(consumer.the_pointer(), serial, cursor, 0, 0);
+    consumer.roundtrip();
+
+    source->show(green);
+    pointer.move_to(60, 60);
+    consumer.roundtrip();
     expect_server_still_works();
 }
