@@ -32,7 +32,7 @@ repos:
     - setuptools # Necessary until beautysh fix their stuff, see: https://github.com/hukkin/mdformat/issues/442
 
 - repo: https://github.com/jackdewinter/pymarkdown
-  rev: 4b13b0235c9921966e8093b46948041075c80460  # frozen: v0.9.42
+  rev: adad1d22b1c3a0b3ee44af9bcd9de89c8fbc8ee6  # frozen: v0.9.43
   hooks:
   - id: pymarkdown
     args:
