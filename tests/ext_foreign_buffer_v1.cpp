@@ -53,7 +53,10 @@ WLCS_CREATE_INTERFACE_DESCRIPTOR(wp_viewport)
 namespace
 {
 uint32_t constexpr red = 0xffff0000;
+uint32_t constexpr green = 0xff00ff00;
 uint32_t constexpr blue = 0xff0000ff;
+uint32_t constexpr yellow = 0xffffff00;
+uint32_t constexpr magenta = 0xffff00ff;
 uint32_t constexpr white = 0xffffffff;
 
 void fill(wlcs::ShmBuffer& buffer, uint32_t color)
@@ -70,6 +73,17 @@ void commit_buffer(wl_surface* surface, wl_buffer* buffer)
     wl_surface_attach(surface, buffer, 0, 0);
     wl_surface_damage_buffer(surface, 0, 0, INT32_MAX, INT32_MAX);
     wl_surface_commit(surface);
+}
+
+void dispatch_for(wlcs::Client& client, std::chrono::seconds duration)
+{
+    try
+    {
+        client.dispatch_until([] { return false; }, duration);
+    }
+    catch (wlcs::Timeout const&)
+    {
+    }
 }
 
 class Window
@@ -455,4 +469,370 @@ TEST_F(ExtForeignBufferTest, can_create_session_from_toplevel_source)
     auto const session = session_for("source");
     consumer.roundtrip();
     EXPECT_NE(session, nullptr);
+}
+
+TEST_F(ExtForeignBufferTest, no_events_before_get_buffer)
+{
+    auto const source = make_toplevel_source("source", red);
+    auto const session = session_for("source");
+    consumer.roundtrip();
+
+    // Neither content nor size changes are reported while there is no buffer
+    source->show(green);
+    source->show(green, 160, 120);
+    consumer.roundtrip();
+
+    EXPECT_THAT(session->sizes(), IsEmpty());
+    EXPECT_THAT(session->invalidated_count(), Eq(0));
+    EXPECT_THAT(session->stopped_count(), Eq(0));
+}
+
+TEST_F(ExtForeignBufferTest, session_remains_usable_after_manager_destroyed)
+{
+    auto const source = make_toplevel_source("source", red);
+    std::optional<wlcs::WlHandle<ext_foreign_buffer_manager_v1>> second_manager;
+    second_manager.emplace(consumer.bind_if_supported<ext_foreign_buffer_manager_v1>(wlcs::AnyVersion));
+    auto const session = session_for("source", *second_manager);
+    second_manager.reset();
+    consumer.roundtrip();
+
+    auto const buffer = buffer_for(*session);
+    EXPECT_THAT(session->sizes(), ElementsAre(SizeEvent{100, 100, 100, 100}));
+
+    auto const [consumer_window, consumer_capture] = make_window_capture_pair();
+    consumer_window->attach(buffer);
+    EXPECT_TRUE(consumer_capture->wait_for_color(red));
+}
+
+TEST_F(ExtForeignBufferTest, session_remains_usable_after_capture_source_destroyed)
+{
+    auto const source = make_toplevel_source("source", red);
+    std::unique_ptr<wlcs::ExtForeignBufferSessionV1> session;
+    {
+        auto const capture_source = capture_source_for("source");
+        session = std::make_unique<wlcs::ExtForeignBufferSessionV1>(
+            ext_foreign_buffer_manager_v1_get_session(manager, capture_source));
+    }
+    consumer.roundtrip();
+
+    auto const buffer = buffer_for(*session);
+    auto const [consumer_window, consumer_capture] = make_window_capture_pair();
+    consumer_window->attach(buffer);
+    EXPECT_TRUE(consumer_capture->wait_for_color(red));
+
+    source->show(green);
+    EXPECT_TRUE(consumer_capture->wait_for_color(green));
+}
+
+TEST_F(ExtForeignBufferTest, sessions_for_the_same_source_are_independent)
+{
+    auto const source = make_toplevel_source("source", red);
+    auto const first = session_for("source");
+    auto const second = session_for("source");
+
+    // Each session can have its own active buffer
+    auto const first_buffer = buffer_for(*first);
+    auto const second_buffer = buffer_for(*second);
+    EXPECT_THAT(first->sizes(), SizeIs(1));
+    EXPECT_THAT(second->sizes(), SizeIs(1));
+
+    auto const [first_consumer_window, first_consumer_capture] = make_window_capture_pair("first-consumer");
+    auto const [second_consumer_window, second_consumer_capture] = make_window_capture_pair("second-consumer");
+    first_consumer_window->attach(first_buffer);
+    second_consumer_window->attach(second_buffer);
+    EXPECT_TRUE(first_consumer_capture->wait_for_color(red));
+    EXPECT_TRUE(second_consumer_capture->wait_for_color(red));
+
+    source->show(green);
+    EXPECT_TRUE(first_consumer_capture->wait_for_color(green));
+    EXPECT_TRUE(second_consumer_capture->wait_for_color(green));
+}
+
+TEST_F(ExtForeignBufferTest, multiple_managers_can_be_used_by_one_client)
+{
+    auto const source = make_toplevel_source("source", red);
+    auto const second_manager = consumer.bind_if_supported<ext_foreign_buffer_manager_v1>(wlcs::AnyVersion);
+    auto const first = session_for("source");
+    auto const second = session_for("source", second_manager);
+
+    auto const first_buffer = buffer_for(*first);
+    auto const second_buffer = buffer_for(*second);
+    EXPECT_THAT(first->sizes(), ElementsAre(SizeEvent{100, 100, 100, 100}));
+    EXPECT_THAT(second->sizes(), ElementsAre(SizeEvent{100, 100, 100, 100}));
+}
+
+TEST_F(ExtForeignBufferTest, get_buffer_sends_size_of_toplevel)
+{
+    auto const source = make_toplevel_source("source", red, 120, 80);
+    auto const session = session_for("source");
+    auto const buffer = buffer_for(*session);
+    EXPECT_THAT(session->sizes(), ElementsAre(SizeEvent{120, 80, 120, 80}));
+}
+
+TEST_F(ExtForeignBufferTest, size_is_sent_once_per_get_buffer)
+{
+    auto const source = make_toplevel_source("source", red);
+    auto const session = session_for("source");
+    auto const buffer = buffer_for(*session);
+    auto const [consumer_window, consumer_capture] = make_window_capture_pair();
+    consumer_window->attach(buffer);
+
+    source->show(green);
+    ASSERT_TRUE(consumer_capture->wait_for_color(green));
+    source->show(yellow);
+    ASSERT_TRUE(consumer_capture->wait_for_color(yellow));
+    consumer.roundtrip();
+
+    EXPECT_THAT(session->sizes(), SizeIs(1));
+}
+
+TEST_F(ExtForeignBufferTest, size_of_scaled_toplevel_is_scaled)
+{
+    auto const source = std::make_unique<Window>(source_client, "source");
+    wl_surface_set_buffer_scale(*source, 2);
+    source->show(red, 200, 160);
+    auto const session = session_for("source");
+
+    auto const buffer = buffer_for(*session);
+
+    ASSERT_THAT(session->sizes(), SizeIs(1));
+    auto const size = session->sizes()[0];
+    EXPECT_THAT(size.logical_width, Eq(100u));
+    EXPECT_THAT(size.logical_height, Eq(80u));
+    EXPECT_THAT(size, AnyOf(Eq(SizeEvent{100, 80, 100, 80}), Eq(SizeEvent{200, 160, 100, 80})));
+}
+
+TEST_F(ExtForeignBufferTest, get_buffer_while_buffer_active_is_an_error)
+{
+    auto const source = make_toplevel_source("source", red);
+    auto const session = session_for("source");
+    auto const buffer = buffer_for(*session);
+
+    EXPECT_PROTOCOL_ERROR(
+        {
+            auto const second_buffer = session->get_buffer();
+            consumer.roundtrip();
+        },
+        &ext_foreign_buffer_session_v1_interface,
+        EXT_FOREIGN_BUFFER_SESSION_V1_ERROR_BUFFER_ACTIVE);
+}
+
+TEST_F(ExtForeignBufferTest, get_buffer_while_unacknowledged_buffer_active_is_an_error)
+{
+    auto const source = make_toplevel_source("source", red);
+    auto const session = session_for("source");
+
+    EXPECT_PROTOCOL_ERROR(
+        {
+            auto const first_buffer = session->get_buffer();
+            auto const second_buffer = session->get_buffer();
+            consumer.roundtrip();
+        },
+        &ext_foreign_buffer_session_v1_interface,
+        EXT_FOREIGN_BUFFER_SESSION_V1_ERROR_BUFFER_ACTIVE);
+}
+
+TEST_F(ExtForeignBufferTest, get_buffer_after_destroying_buffer_sends_size_without_source_damage)
+{
+    auto const source = make_toplevel_source("source", red);
+    auto const session = session_for("source");
+    {
+        auto const buffer = buffer_for(*session);
+    }
+
+    auto const buffer = buffer_for(*session);
+    EXPECT_THAT(session->sizes(), ElementsAre(SizeEvent{100, 100, 100, 100}, SizeEvent{100, 100, 100, 100}));
+}
+
+TEST_F(ExtForeignBufferTest, get_buffer_after_invalidated_without_destroying_buffer_is_an_error)
+{
+    auto const source = make_toplevel_source("source", red);
+    auto const session = session_for("source");
+    auto const buffer = buffer_for(*session);
+    source->show(red, 160, 120);
+    consumer.dispatch_until([&] { return session->invalidated_count() > 0; });
+
+    EXPECT_PROTOCOL_ERROR(
+        {
+            auto const second_buffer = session->get_buffer();
+            consumer.roundtrip();
+        },
+        &ext_foreign_buffer_session_v1_interface,
+        EXT_FOREIGN_BUFFER_SESSION_V1_ERROR_BUFFER_ACTIVE);
+}
+
+TEST_F(ExtForeignBufferTest, attaching_foreign_buffer_maps_toplevel)
+{
+    auto const source = make_toplevel_source("source", red);
+    auto const session = session_for("source");
+    auto const buffer = buffer_for(*session);
+    Window const window{consumer, "consumer"};
+    commit_buffer(window, buffer);
+    consumer.roundtrip();
+    toplevel("consumer");
+    auto const capture = capture_of("consumer");
+    EXPECT_THAT(capture->size(), Eq(wlcs::Size{100, 100}));
+    EXPECT_THAT(current_color("consumer"), Optional(red));
+}
+
+TEST_F(ExtForeignBufferTest, content_matches_source)
+{
+    // A different color in each quadrant, to catch the content being flipped or rotated
+    auto const quadrant_color = [](int x, int y)
+        {
+            return y < 50 ? (x < 50 ? red : green) : (x < 50 ? yellow : magenta);
+        };
+    auto const source = std::make_unique<Window>(source_client, "source");
+    source->show_pattern(quadrant_color);
+    toplevel("source");
+    auto const session = session_for("source");
+    auto const buffer = buffer_for(*session);
+    auto const [consumer_window, consumer_capture] = make_window_capture_pair();
+
+    consumer_window->attach(buffer);
+
+    EXPECT_TRUE(consumer_capture->wait_for(
+        [&](CapturedFrame const& image)
+        {
+            if (image.size != wlcs::Size{100, 100})
+            {
+                return false;
+            }
+            for (int y = 0; y < 100; ++y)
+            {
+                for (int x = 0; x < 100; ++x)
+                {
+                    if (image.at(x, y) != quadrant_color(x, y))
+                    {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        },
+        "the source's quadrants"));
+}
+
+TEST_F(ExtForeignBufferTest, foreign_buffer_on_subsurface)
+{
+    auto const source = make_toplevel_source("source", red, 50, 50);
+    auto const session = session_for("source");
+    auto const buffer = buffer_for(*session);
+    auto const [consumer_window, consumer_capture] = make_window_capture_pair();
+
+    wlcs::Subsurface subsurface{consumer_window->surface};
+    wl_subsurface_set_position(subsurface, 50, 50);
+    wl_subsurface_set_desync(subsurface);
+    commit_buffer(subsurface, buffer);
+    consumer_window->show(blue);
+
+    auto const matches = [](uint32_t color)
+        {
+            return [color](CapturedFrame const& image)
+                {
+                    return image.size == wlcs::Size{100, 100} && image.at(25, 25) == blue && image.at(75, 75) == color;
+                };
+        };
+    EXPECT_TRUE(consumer_capture->wait_for(matches(red), "red subsurface over blue parent"));
+
+    source->show(green, 50, 50);
+    EXPECT_TRUE(consumer_capture->wait_for(matches(green), "green subsurface over blue parent"));
+}
+
+TEST_F(ExtForeignBufferTest, same_client_can_be_source_and_consumer)
+{
+    auto const source = make_toplevel_source(consumer, "source", red);
+    auto const session = session_for("source");
+    auto const buffer = buffer_for(*session);
+    auto const [consumer_window, consumer_capture] = make_window_capture_pair();
+    consumer_window->attach(buffer);
+    ASSERT_TRUE(consumer_capture->wait_for_color(red));
+
+    source->show(green);
+
+    EXPECT_TRUE(consumer_capture->wait_for_color(green));
+}
+
+TEST_F(ExtForeignBufferTest, resize_without_buffer_does_not_invalidate)
+{
+    auto const source = make_toplevel_source("source", red);
+    auto const session = session_for("source");
+    {
+        auto const buffer = buffer_for(*session);
+    }
+    consumer.roundtrip();
+
+    source->show(green, 160, 120);
+    dispatch_for(consumer, wlcs::helpers::a_short_time());
+    EXPECT_THAT(session->invalidated_count(), Eq(0));
+
+    // The next buffer describes the new size directly
+    auto const buffer = buffer_for(*session);
+    EXPECT_THAT(session->sizes().back(), Eq(SizeEvent{160, 120, 160, 120}));
+    auto const [consumer_window, consumer_capture] = make_window_capture_pair();
+    consumer_window->attach(buffer);
+    EXPECT_TRUE(consumer_capture->wait_for(
+        [](CapturedFrame const& image) { return image.size == wlcs::Size{160, 120} && image.centre() == green; },
+        "160x120 green"));
+}
+
+TEST_F(ExtForeignBufferTest, session_for_closed_toplevel_sends_stopped)
+{
+    auto source = make_toplevel_source("source", red);
+    auto const capture_source = capture_source_for("source");
+    consumer.roundtrip();
+
+    source.reset();
+    source_client.roundtrip();
+    consumer.roundtrip();
+
+    wlcs::ExtForeignBufferSessionV1 const session{ext_foreign_buffer_manager_v1_get_session(manager, capture_source)};
+    consumer.dispatch_until([&] { return session.stopped_count() > 0; });
+    dispatch_for(consumer, wlcs::helpers::a_short_time());
+    EXPECT_THAT(session.stopped_count(), Eq(1));
+}
+
+TEST_F(ExtForeignBufferTest, buffer_can_be_destroyed_before_its_size_arrives)
+{
+    auto const source = make_toplevel_source("source", red);
+    auto const session = session_for("source");
+    {
+        auto const buffer = session->get_buffer();
+    }
+    consumer.roundtrip();
+
+    auto const buffer = buffer_for(*session);
+    EXPECT_THAT(session->sizes().back(), Eq(SizeEvent{100, 100, 100, 100}));
+}
+
+TEST_F(ExtForeignBufferTest, toplevel_can_show_its_own_content)
+{
+    auto const window = make_toplevel_source(consumer, "consumer", blue);
+    auto const session = session_for("consumer");
+    auto const buffer = buffer_for(*session);
+
+    window->attach(buffer);
+    dispatch_for(consumer, wlcs::helpers::a_short_time());
+
+    EXPECT_THAT(session->sizes(), SizeIs(1));
+    EXPECT_THAT(session->invalidated_count(), Eq(0));
+    expect_server_still_works();
+}
+
+TEST_F(ExtForeignBufferTest, toplevels_can_show_each_others_content)
+{
+    auto const first = make_toplevel_source(consumer, "first", red);
+    auto const second = make_toplevel_source(consumer, "second", green);
+    auto const first_session = session_for("first");
+    auto const second_session = session_for("second");
+    auto const first_buffer = buffer_for(*first_session);
+    auto const second_buffer = buffer_for(*second_session);
+
+    first->attach(second_buffer);
+    second->attach(first_buffer);
+    dispatch_for(consumer, wlcs::helpers::a_short_time());
+
+    EXPECT_THAT(first_session->sizes(), SizeIs(1));
+    EXPECT_THAT(second_session->sizes(), SizeIs(1));
+    expect_server_still_works();
 }
