@@ -172,6 +172,7 @@ option(WLCS_BUILD_UBSAN "Build a test runner with UndefinedBehaviourSanitizer an
 
 set(WLCS_TESTS
   tests/ext_data_control_v1.cpp
+  tests/ext_foreign_buffer_v1.cpp
   tests/ext_foreign_toplevel_list_v1.cpp
   tests/ext_image_copy_capture_v1.cpp
   tests/ext_input_trigger_action_v1.cpp
